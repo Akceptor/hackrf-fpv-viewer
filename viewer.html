@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FPV Viewer</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; background: #101418; color: #e5eef3; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: 14px; max-width: 1040px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 23px; }
+  h2 { font-size: 16px; }
+  header, form, .heading { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  header { justify-content: space-between; margin-bottom: 12px; }
+  #status { color: #91daca; }
+  #message { color: #ffb79c; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 12px; align-items: start; }
+  section, form { background: #181f25; border: 1px solid #2d3944; border-radius: 12px; }
+  section { overflow: hidden; }
+  .heading { padding: 12px 15px; justify-content: space-between; }
+  .meta { color: #a7b7c2; font-variant-numeric: tabular-nums; }
+  .screen { background: #070a0c; display: grid; aspect-ratio: 4 / 3; max-height: max(180px, calc(100dvh - 200px)); place-items: center; }
+  canvas, .screen p { grid-area: 1 / 1; }
+  canvas { width: 100%; height: 100%; min-width: 0; min-height: 0; aspect-ratio: 4 / 3; object-fit: contain; }
+  .screen p { color: #b6c4ce; z-index: 1; }
+  form { margin-top: 10px; padding: 10px; gap: 8px; align-items: end; }
+  label { display: grid; gap: 4px; color: #b6c4ce; font-size: 13px; }
+  fieldset { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 5px 8px 7px; border: 1px solid #435260; border-radius: 7px; }
+  legend { color: #b6c4ce; font-size: 13px; }
+  fieldset label { display: flex; align-items: center; gap: 3px; cursor: pointer; }
+  button, input { font: inherit; color: inherit; border: 1px solid #435260; border-radius: 7px; padding: 7px 10px; background: #212b34; }
+  button { cursor: pointer; font-weight: 600; }
+  button:disabled, input:disabled { opacity: .5; cursor: default; }
+  button.primary { color: #091c19; background: #91daca; border-color: #91daca; }
+  input { width: 90px; }
+  input[type="checkbox"] { width: auto; margin: 0; accent-color: #91daca; }
+  table { width: 100%; border-collapse: collapse; text-align: left; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 7px; border-top: 1px solid #2a3540; }
+  th { color: #a7b7c2; font-weight: 500; font-size: 13px; }
+  td button { border: 0; background: transparent; padding: 2px 0; color: #b6e3ed; }
+  tr.current { background: #263d3c; }
+  .detection { font-size: 13px; font-weight: 650; white-space: nowrap; }
+  .detection[data-kind="rf"] { color: #ffd18b; }
+  .detection[data-kind="sync"] { color: #a9ccff; }
+  .detection[data-kind="video"] { color: #91daca; }
+  .channels { max-height: max(180px, calc(100dvh - 120px)); overflow: auto; }
+  .channels thead { position: sticky; top: 0; background: #181f25; }
+  #message:empty { display: none; }
+  #message { margin-top: 10px; }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: #b6e3ed; }
+  .diagnostic-tools { display: flex; gap: 10px; align-items: center; margin: 8px 0; }
+  textarea { width: 100%; min-height: 120px; resize: vertical; color: #dae8ef; background: #070a0c;
+             border: 1px solid #435260; border-radius: 7px; padding: 8px; }
+  @media (max-width: 780px) {
+    body { padding: 14px; }
+    main { grid-template-columns: 1fr; }
+    .channels { max-height: 300px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>FPV Viewer</h1>
+  <p id="status" role="status">Connecting</p>
+</header>
+<main>
+  <div>
+    <section aria-label="Video preview">
+      <div class="heading"><h2>Preview</h2><span class="meta" id="videoMeta"></span></div>
+      <div class="screen">
+        <canvas id="preview" width="480" height="240" aria-label="Decoded analog FPV video"></canvas>
+        <p id="placeholder">Start a scan or tune to a frequency</p>
+      </div>
+    </section>
+    <form id="controls">
+      <label>MHz<input id="frequency" type="number" value="5806" min="5300" max="5999" required></label>
+      <label>LNA gain (dB)<input id="lna" type="number" value="16" min="0" max="40" step="8" required></label>
+      <label>VGA gain (dB)<input id="vga" type="number" value="16" min="0" max="62" step="2" required></label>
+      <fieldset id="scanBands" disabled><legend>Scan bands</legend></fieldset>
+      <button id="scan" class="primary" type="button" disabled>Start scan</button>
+      <button id="tune" type="submit" disabled>Tune</button>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="demo" type="button" disabled>Demo</button>
+    </form>
+    <p id="message" role="alert"></p>
+    <details id="diagnostics">
+      <summary>Receiver diagnostics</summary>
+      <div class="diagnostic-tools">
+        <button id="copyLog" type="button">Copy log</button>
+        <span id="logStatus" role="status"></span>
+      </div>
+      <textarea id="log" aria-label="Receiver diagnostic log" readonly spellcheck="false"></textarea>
+    </details>
+  </div>
+  <section aria-label="Channel readings">
+    <div class="heading"><h2>FPV channels</h2></div>
+    <div class="channels">
+      <table>
+        <thead><tr><th>MHz</th><th>Channel</th><th>dBFS</th><th>Detection</th></tr></thead>
+        <tbody id="channels"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+  const get = id => document.getElementById(id);
+  const canvas = get('preview');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const image = ctx.createImageData(canvas.width, canvas.height);
+  const rows = new Map();
+  const labels = {
+    idle: 'Ready', starting: 'Starting', scanning: 'Scanning',
+    receiving: 'Waiting for video sync', acquiring: 'Sync detected · acquiring picture', locked: 'Video locked',
+    'sync-only': 'Horizontal sync only',
+    demo: 'Synthetic video', stopping: 'Stopping', error: 'Receiver error',
+  };
+  const detections = { rf: 'RF detected', sync: 'Sync detected', video: 'Video locked' };
+  let sequence = -1;
+  let busy = false;
+  let active = false;
+  let bandPlan;
+  let displayedBands;
+  const bandInputs = new Map();
+  const selectedBands = () => [...bandInputs].filter(([, input]) => input.checked).map(([band]) => band);
+  const settingIds = ['frequency', 'lna', 'vga'];
+  const storageKey = 'fpv-viewer-settings';
+  let savedSettings = {};
+  try {
+    savedSettings = JSON.parse(localStorage.getItem(storageKey)) || {};
+  } catch {
+    // The viewer still works if browser storage is unavailable.
+  }
+  for (const id of settingIds) {
+    if (!Number.isInteger(savedSettings[id])) continue;
+    const input = get(id);
+    const fallback = input.value;
+    input.value = savedSettings[id];
+    if (!input.validity.valid) input.value = fallback;
+  }
+
+  function saveSettings() {
+    const values = Object.fromEntries(settingIds.map(id => [id, get(id).valueAsNumber]));
+    for (const id of settingIds) {
+      if (!get(id).validity.valid) values[id] = savedSettings[id];
+    }
+    savedSettings = { ...values, scanBands: selectedBands() };
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(savedSettings));
+    } catch {
+      // Storage can be disabled or full.
+    }
+  }
+
+  function populate() {
+    const selection = selectedBands();
+    const key = selection.join(',');
+    if (!bandPlan || displayedBands === key) return;
+    displayedBands = key;
+    rows.clear();
+    get('channels').replaceChildren();
+    const names = new Map();
+    for (const name of selection) {
+      bandPlan[name].forEach((mhz, index) => {
+        const channel = name + (index + 1);
+        names.set(mhz, [...(names.get(mhz) || []), channel]);
+      });
+    }
+    for (const [mhz, list] of names) {
+      const row = get('channels').insertRow();
+      const button = document.createElement('button');
+      button.textContent = mhz;
+      button.title = 'Set manual frequency';
+      button.onclick = () => { get('frequency').value = mhz; saveSettings(); };
+      row.insertCell().append(button);
+      row.insertCell().textContent = list.join(' / ');
+      const power = row.insertCell();
+      const sync = row.insertCell();
+      sync.className = 'detection';
+      rows.set(mhz, { row, power, sync });
+    }
+  }
+
+  function setControls() {
+    for (const id of ['tune', 'demo', 'lna', 'vga', 'scanBands']) get(id).disabled = busy || active;
+    get('scan').disabled = busy || active || !selectedBands().length;
+    get('stop').disabled = busy || !active;
+  }
+
+  async function command(mode) {
+    if (busy || (mode !== 'stop' && !get('controls').reportValidity())) return;
+    if (mode !== 'stop') saveSettings();
+    busy = true;
+    setControls();
+    get('message').textContent = '';
+    try {
+      const response = await fetch(mode === 'stop' ? '/stop' : '/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode, scanBands: selectedBands(), frequency: get('frequency').valueAsNumber, lna: get('lna').valueAsNumber,
+          vga: get('vga').valueAsNumber,
+        }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      active = true;
+    } catch (error) {
+      get('message').textContent = error.message;
+    } finally {
+      busy = false;
+      setControls();
+    }
+  }
+
+  get('controls').onsubmit = event => { event.preventDefault(); command('tune'); };
+  for (const id of settingIds) get(id).oninput = saveSettings;
+  get('scanBands').onchange = () => { saveSettings(); populate(); setControls(); };
+  for (const mode of ['scan', 'stop', 'demo']) get(mode).onclick = () => command(mode);
+
+  async function refreshLog() {
+    const response = await fetch('/diagnostics');
+    if (!response.ok) throw new Error('Could not load receiver diagnostics.');
+    const log = get('log');
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 12;
+    const contents = await response.text();
+    if (log.value !== contents) log.value = contents;
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  }
+  async function updateLog() {
+    try {
+      if (get('diagnostics').open) await refreshLog();
+    } catch (error) {
+      get('logStatus').textContent = error.message;
+    } finally {
+      setTimeout(updateLog, 1000);
+    }
+  }
+  get('copyLog').onclick = async () => {
+    try {
+      await refreshLog();
+      await navigator.clipboard.writeText(get('log').value);
+      get('logStatus').textContent = 'Copied';
+    } catch {
+      get('log').select();
+      get('logStatus').textContent = 'Press Ctrl+C to copy the selected log.';
+    }
+  };
+  updateLog();
+
+  async function update() {
+    try {
+      const state = await (await fetch('/status')).json();
+      if (!bandPlan) {
+        bandPlan = state.bands;
+        for (const band of Object.keys(bandPlan)) {
+          const label = document.createElement('label');
+          const input = document.createElement('input');
+          input.type = 'checkbox';
+          input.checked = !Array.isArray(savedSettings.scanBands) || savedSettings.scanBands.includes(band);
+          label.append(input, band);
+          bandInputs.set(band, input);
+          get('scanBands').append(label);
+        }
+      }
+      if (state.scanBands && !['idle', 'error'].includes(state.phase)) {
+        for (const [band, input] of bandInputs) input.checked = state.scanBands.includes(band);
+      }
+      populate();
+      active = !['idle', 'error'].includes(state.phase);
+      setControls();
+      get('status').textContent = labels[state.phase];
+      if (state.message) get('message').textContent = state.message;
+      get('videoMeta').textContent = state.frequency
+        ? [state.frequency + ' MHz', state.standard].filter(Boolean).join(' · ') : '';
+      for (const [mhz, { row, power, sync }] of rows) {
+        row.classList.toggle('current', mhz === state.frequency);
+        const reading = state.readings[mhz];
+        power.textContent = reading?.power ?? '—';
+        const kind = reading?.detection || '';
+        sync.dataset.kind = kind;
+        sync.textContent = detections[kind] || '—';
+        sync.title = reading ? [
+          `${reading.syncLines} consecutive horizontal sync pulses`,
+          ...(reading.aboveNoise === null ? [] : [`${reading.aboveNoise} dB relative to scan floor`]),
+        ].join(' · ') : '';
+      }
+      if (state.phase === 'locked' || state.phase === 'demo') {
+        if (sequence !== state.sequence) {
+          const response = await fetch('/frame');
+          if (response.ok) {
+            const pixels = new Uint8Array(await response.arrayBuffer());
+            if (pixels.length !== image.data.length / 4) throw new Error('Invalid video frame size.');
+            for (let i = 0, j = 0; i < pixels.length; i++, j += 4) {
+              image.data[j] = image.data[j + 1] = image.data[j + 2] = pixels[i];
+              image.data[j + 3] = 255;
+            }
+            ctx.putImageData(image, 0, 0);
+            sequence = Number(response.headers.get('X-Frame'));
+            get('placeholder').hidden = true;
+          }
+        }
+      } else {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        get('placeholder').hidden = false;
+        const placeholders = {
+          acquiring: 'Trying to lock PAL or NTSC field sync',
+          'sync-only': 'Horizontal sync detected. No decodable video yet.',
+        };
+        get('placeholder').textContent = placeholders[state.phase]
+          || (active ? 'Waiting for analog video' : 'Start a scan or tune to a frequency');
+      }
+    } catch {
+      get('status').textContent = 'Viewer disconnected';
+    } finally {
+      setTimeout(update, 50);
+    }
+  }
+  update();
+</script>
+</body>
+</html>
