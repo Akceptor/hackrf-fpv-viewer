@@ -9,6 +9,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Decoder, MIN_SYNC_LINES, SAMPLE_RATE } from './decoder.mjs';
 import { makeDemoField } from './demo.mjs';
+import {
+  ELRS_DOMAINS, ELRS_RATES, ELRS_SAMPLE_RATE, ELRS_TEMPLATES, ElrsUidSolver, LoraDemodulator,
+  buildSyncPacketBytes, domainChannelMhz, fhssBuildSequence, synthesizeLoraIQ,
+} from './elrs.mjs';
 
 const bands = {
   A: [5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725],
@@ -26,6 +30,10 @@ const port = Number(process.env.PORT || 8765);
 const host = '127.0.0.1';
 const origin = `http://${host}:${port}`;
 const state = { phase: 'idle', scanBands: null, frequency: null, standard: '', sequence: 0, message: '', readings: {} };
+const controlState = {
+  phase: 'idle', mode: null, rateKey: '2g4-150', domain: 'ISM2G4', channelIndex: 40,
+  frequencyMhz: 2440, power: -100, packets: 0, crcOk: 0, message: '', solver: null,
+};
 const RF_MARGIN_DB = 6;
 const FIELD_LOCK_TIMEOUT_MS = 4000;
 let frame = null;
@@ -256,8 +264,188 @@ async function run(active, { mode, scanBands, frequency, lna, vga }) {
 function stop() {
   if (!session) return;
   session.stopped = true;
-  state.phase = 'stopping';
+  if (session.kind === 'control') controlState.phase = 'stopping';
+  else state.phase = 'stopping';
   session.closeStream?.();
+}
+
+function receiveControl(settings) {
+  if (session) throw new Error('Stop the current session before starting another.');
+  const { mode, rateKey = '2g4-150', channelIndex, lna, vga } = settings;
+  const rate = ELRS_RATES[rateKey];
+  if (!rate) throw new Error('Select a valid ELRS rate.');
+  const domain = ELRS_DOMAINS[rate.domain];
+  const chIdx = Number.isInteger(channelIndex) ? channelIndex : domain.syncIndex;
+  if (!['tune', 'scan', 'demo'].includes(mode) || chIdx < 0 || chIdx >= domain.channels
+      || !Number.isInteger(lna) || lna < 0 || lna > 40 || lna % 8
+      || !Number.isInteger(vga) || vga < 0 || vga > 62 || vga % 2) {
+    throw new Error('Enter a valid channel index and gain steps.');
+  }
+  const active = { stopped: false, closeStream: null, kind: 'control' };
+  session = active;
+  const solver = new ElrsUidSolver(rate.domain);
+  Object.assign(controlState, {
+    phase: 'starting', mode, rateKey, domain: rate.domain, channelIndex: chIdx,
+    frequencyMhz: domainChannelMhz(rate.domain, chIdx), power: -100, packets: 0, crcOk: 0,
+    message: '', solver: solver.summary(),
+  });
+  log.length = 0;
+  record('Control session started', { mode, rateKey, domain: rate.domain, channelIndex: chIdx, lna, vga });
+  runControl(active, { mode, rate, domainKey: rate.domain, channelIndex: chIdx, lna, vga, solver }).catch(error => {
+    if (!active.stopped) {
+      record('Control receiver error', { message: error.message });
+      Object.assign(controlState, { phase: 'error', message: error.message });
+    }
+  }).finally(() => {
+    session = null;
+    if (active.stopped) Object.assign(controlState, { phase: 'idle', mode: null, message: '' });
+  });
+}
+
+async function runControl(active, { mode, rate, domainKey, channelIndex, lna, vga, solver }) {
+  const domain = ELRS_DOMAINS[domainKey];
+  if (mode === 'demo') {
+    const demoUid = [0x00, 0x00, 0x2B, 0xCD, 0x56, 0x78];
+    const seed = ((demoUid[2] << 24) | (demoUid[3] << 16) | (demoUid[4] << 8) | (demoUid[5] ^ 4)) >>> 0;
+    const seq = fhssBuildSequence(seed, domain.channels, domain.syncIndex);
+    const demod = new LoraDemodulator({
+      bw: rate.bw, sf: rate.sf, cr: rate.cr,
+      onPacket: sync => {
+        const ch = seq[sync.fhssIndex];
+        controlState.channelIndex = ch;
+        controlState.frequencyMhz = domainChannelMhz(domainKey, ch);
+        solver.addSyncPacket(sync, ch);
+        controlState.solver = solver.summary();
+      },
+    });
+    controlState.phase = 'demo';
+    let step = 0;
+    await new Promise(resolve => {
+      const timer = setInterval(() => {
+        const idx = step % 16;
+        const ch = seq[idx];
+        controlState.channelIndex = ch;
+        controlState.frequencyMhz = domainChannelMhz(domainKey, ch);
+        const pkt = buildSyncPacketBytes({
+          uid2: demoUid[2], uid3: demoUid[3], uid4: demoUid[4], uid5: demoUid[5],
+          fhssIndex: idx, nonce: (step * 3) & 0xFF, otaVersion: 4,
+        });
+        demod.push(synthesizeLoraIQ(pkt, { sf: rate.sf, bw: rate.bw, cr: rate.cr }));
+        demod.push(new Int8Array(1024));
+        controlState.power = demod.metrics.power;
+        controlState.packets = demod.metrics.packets;
+        controlState.crcOk = demod.metrics.crcOk;
+        controlState.solver = solver.summary();
+        step++;
+      }, 220);
+      active.closeStream = () => { clearInterval(timer); resolve(); };
+    });
+    return;
+  }
+
+  const channels = mode === 'scan'
+    ? [domain.syncIndex, ...Array.from({ length: domain.channels }, (_, i) => i).filter(i => i !== domain.syncIndex)]
+    : [channelIndex];
+
+  for (let idx = 0; !active.stopped; idx = (idx + 1) % channels.length) {
+    const ch = channels[idx];
+    const mhz = domainChannelMhz(domainKey, ch);
+    const centerHz = Math.round(mhz * 1_000_000);
+    Object.assign(controlState, {
+      phase: mode === 'scan' ? 'scanning' : 'receiving',
+      channelIndex: ch, frequencyMhz: mhz,
+    });
+    const sampleRate = rate.sampleRate || ELRS_SAMPLE_RATE;
+    const basebandHz = rate.basebandHz || 1_750_000;
+    const demod = new LoraDemodulator({
+      sampleRate, bw: rate.bw, sf: rate.sf, cr: rate.cr,
+      onPacket: sync => {
+        solver.addSyncPacket(sync, ch);
+        controlState.solver = solver.summary();
+        controlState.phase = 'locked';
+        record('ELRS Sync decoded', { mhz, ch, fhssIndex: sync.fhssIndex, uid4: sync.uid4, uid5: sync.uid5 });
+      },
+    });
+    record('Control tuning', { mhz, ch, centerHz, loraBwHz: rate.bw, sampleRate, basebandHz });
+    const destination = process.platform === 'win32'
+      ? String.raw`\\.\pipe\fpv-elrs-${randomUUID()}` : '-';
+    const pipe = destination === '-' ? null : createPipe();
+    let iqSocket;
+    if (pipe) {
+      pipe.listen(destination);
+      await once(pipe, 'listening');
+      if (active.stopped) { pipe.close(); return; }
+    }
+
+    await new Promise((resolve, reject) => {
+      const child = spawn(tool, [
+        '-r', destination, '-f', String(centerHz), '-s', String(sampleRate),
+        '-b', String(basebandHz), '-l', String(lna), '-g', String(vga), '-a', '0', '-p', '0',
+      ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      let diagnostics = '';
+      let closing = false;
+      let firstData = 0;
+      let lastData = 0;
+      let failure;
+      const started = Date.now();
+      active.closeStream = () => {
+        if (closing) return;
+        closing = true;
+        child.kill();
+      };
+      const onIQ = bytes => {
+        if (closing) return;
+        lastData = Date.now();
+        firstData ||= lastData;
+        demod.push(bytes);
+      };
+      if (pipe) {
+        child.stdout.resume();
+        pipe.on('connection', socket => {
+          if (iqSocket || closing) { socket.destroy(); return; }
+          iqSocket = socket;
+          socket.on('data', onIQ);
+          socket.on('error', error => {
+            if (closing) return;
+            failure = error.message;
+            active.closeStream();
+          });
+        });
+      } else child.stdout.on('data', onIQ);
+      child.stderr.on('data', data => { diagnostics = (diagnostics + data).slice(-2000); });
+      child.on('error', error => {
+        failure = error.code === 'ENOENT'
+          ? 'hackrf_transfer was not found. Install HackRF Tools or set HACKRF_TRANSFER to its full path.'
+          : error.message;
+      });
+      const timer = setInterval(() => {
+        const now = Date.now();
+        controlState.power = demod.metrics.power;
+        controlState.packets = demod.metrics.packets;
+        controlState.crcOk = demod.metrics.crcOk;
+        if (now - (lastData || started) > 4000) {
+          failure = 'No IQ arrived from the HackRF. Check the connection and close other SDR applications.';
+          active.closeStream();
+          return;
+        }
+        if (mode === 'scan' && firstData && now - firstData > 1100) {
+          active.closeStream();
+        }
+      }, 100);
+      child.on('close', (code, signal) => {
+        clearInterval(timer);
+        iqSocket?.destroy();
+        pipe?.close();
+        active.closeStream = null;
+        if (active.stopped || (closing && !failure)) resolve();
+        else {
+          const reason = diagnostics.split(/\r?\n/).filter(line => /failed|error|invalid/i.test(line)).at(-1);
+          reject(new Error(failure || reason || diagnostics.trim().split(/\r?\n/).at(-1)
+            || `HackRF capture ended (${code ?? signal}).`));
+        }
+      });
+    });
+  }
 }
 
 const htmlFile = new URL('./viewer.html', import.meta.url);
@@ -276,6 +464,10 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (req.url === '/status') { res.end(JSON.stringify({ ...state, bands })); return; }
+    if (req.url === '/control/status') {
+      res.end(JSON.stringify({ ...controlState, domains: ELRS_DOMAINS, rates: ELRS_RATES, templates: ELRS_TEMPLATES }));
+      return;
+    }
     if (req.url === '/diagnostics') {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.end(log.map(entry => JSON.stringify(entry)).join('\n'));
@@ -288,20 +480,22 @@ const server = createServer(async (req, res) => {
       return;
     }
   }
-  if (req.method === 'POST' && ['/start', '/stop'].includes(req.url)) {
+  if (req.method === 'POST' && ['/start', '/stop', '/control/start', '/control/stop'].includes(req.url)) {
     if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json') {
       res.writeHead(403).end();
       return;
     }
     try {
-      if (req.url === '/stop') stop();
+      if (req.url === '/stop' || req.url === '/control/stop') stop();
       else {
         let body = '';
         for await (const chunk of req) {
           body += chunk;
           if (body.length > 1024) throw new Error('Settings are too large.');
         }
-        receive(JSON.parse(body));
+        const payload = JSON.parse(body);
+        if (req.url === '/control/start') receiveControl(payload);
+        else receive(payload);
       }
       res.writeHead(204).end();
     } catch (error) {
