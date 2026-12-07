@@ -98,7 +98,7 @@ export function parseSyncPacket(bytes) {
   masked[0] = type; // crcHigh zeroed before CRC calculation
 
   let matchedVersion = null;
-  for (const otaVersion of [4, 3]) {
+  for (const otaVersion of [4, 3, 2]) {
     const init = (((uid4 << 8) | uid5) ^ (otaVersion << 8)) & 0x3FFF;
     if (crc14(masked, 7, init) === inCrc) {
       matchedVersion = otaVersion;
@@ -248,12 +248,13 @@ export function encodeLoraSymbols(payload, { sf, cr = 1 }) {
   while (codewords.length % sf !== 0) codewords.push(0);
 
   const symbols = [];
-  // 8 preamble upchirps + 2 sync + 2.25 downchirps (represented as markers)
+  // 8 preamble upchirps + 2 sync + 2.25 downchirps (standard LoRa SFD)
   for (let i = 0; i < 8; i++) symbols.push({ type: 'up', bin: 0 });
   symbols.push({ type: 'up', bin: (0x12 >> 4) * 8 }); // sync 1
   symbols.push({ type: 'up', bin: (0x12 & 0x0F) * 8 }); // sync 2
   symbols.push({ type: 'down', bin: 0 });
   symbols.push({ type: 'down', bin: 0 });
+  symbols.push({ type: 'down', bin: 0, len: Math.max(1, n >> 2) });
 
   for (let blk = 0; blk < codewords.length; blk += sf) {
     const syms = new Array(cwLen).fill(0);
@@ -264,8 +265,10 @@ export function encodeLoraSymbols(payload, { sf, cr = 1 }) {
       }
     }
     for (const val of syms) {
-      const gray = val ^ (val >> 1); // inverse Gray of binary-to-Gray
-      symbols.push({ type: 'up', bin: gray & (n - 1) });
+      // Semtech SX127x TX applies Gray-to-binary so RX decodes with val ^ (val >> 1)
+      let bin = val;
+      for (let shift = 1; shift < sf; shift <<= 1) bin ^= (bin >> shift);
+      symbols.push({ type: 'up', bin: bin & (n - 1) });
     }
   }
   return symbols;
@@ -287,6 +290,7 @@ export function synthesizeLoraIQ(payload, { sf, bw, sampleRate = ELRS_SAMPLE_RAT
   let symIdx = 0;
   while (symIdx < symbols.length && outIdx < totalOut) {
     const sym = symbols[symIdx];
+    const symLen = sym.len || n;
     const base = sym.type === 'down' ? down : up;
     const k = Math.floor(frac);
     const shifted = (k + sym.bin) & (n - 1);
@@ -296,8 +300,8 @@ export function synthesizeLoraIQ(payload, { sf, bw, sampleRate = ELRS_SAMPLE_RAT
     iq[outIdx * 2 + 1] = Math.max(-127, Math.min(127, Math.round(base.im[shifted] * sigAmp + n2)));
     outIdx++;
     frac += step;
-    if (frac >= n) {
-      frac -= n;
+    if (frac >= symLen) {
+      frac -= symLen;
       symIdx++;
     }
   }
@@ -317,20 +321,31 @@ export class LoraDemodulator {
     this.upChirp = makeChirp(this.n, false);
     this.step = bw / sampleRate;
     this.phaseAcc = 0;
-    this.symRe = new Float32Array(this.n);
-    this.symIm = new Float32Array(this.n);
-    this.symFill = 0;
+    this.accRe = 0;
+    this.accIm = 0;
+    this.accCount = 0;
+    this.dcRe = 0;
+    this.dcIm = 0;
+
+    this.chipCap = 64 * this.n;
+    this.chipRe = new Float32Array(this.chipCap);
+    this.chipIm = new Float32Array(this.chipCap);
+    this.chipLen = 0;
+    this.chipPos = 0;
+
     this.fftRe = new Float32Array(this.n);
     this.fftIm = new Float32Array(this.n);
 
     this.state = 'PREAMBLE';
     this.preambleHits = 0;
-    this.sfdWait = 0;
+    this.sfdSearchStart = 0;
     this.lastBin = -1;
+    this.fracCfo = 0;
     this.payloadBins = [];
     const nibbles = packetBytes * 2;
-    const blocks = Math.ceil(nibbles / sf);
-    this.expectedSymbols = blocks * (cr + 4);
+    this.blocks = Math.ceil(nibbles / sf);
+    this.expectedSymbols = this.blocks * (cr + 4);
+    this.maxSymbols = this.blocks * 8;
     this.specRe = new Float32Array(64);
     this.specIm = new Float32Array(64);
     this.spectrum = new Array(64).fill(-90);
@@ -342,8 +357,8 @@ export class LoraDemodulator {
     for (let k = 0; k < 64; k++) {
       // Hann window across 64 IQ samples for a clean 2 MHz waterfall slice
       const w = 0.5 * (1 - Math.cos((2 * Math.PI * k) / 63));
-      this.specRe[k] = (buf[k * 2] / 128) * w;
-      this.specIm[k] = (buf[k * 2 + 1] / 128) * w;
+      this.specRe[k] = (buf[k * 2] / 128 - this.dcRe) * w;
+      this.specIm[k] = (buf[k * 2 + 1] / 128 - this.dcIm) * w;
     }
     fft(this.specRe, this.specIm, false);
     for (let k = 0; k < 64; k++) {
@@ -354,39 +369,81 @@ export class LoraDemodulator {
     }
   }
 
+  pushChip(re, im) {
+    if (this.chipLen >= this.chipCap) {
+      this.processChips();
+    }
+    if (this.chipLen >= this.chipCap) {
+      const keepFrom = Math.min(this.chipPos, this.sfdSearchStart || this.chipPos);
+      const drop = Math.max(0, keepFrom - this.n * 4);
+      if (drop > 0) {
+        this.chipRe.copyWithin(0, drop, this.chipLen);
+        this.chipIm.copyWithin(0, drop, this.chipLen);
+        this.chipLen -= drop;
+        this.chipPos = Math.max(0, this.chipPos - drop);
+        this.sfdSearchStart = Math.max(0, this.sfdSearchStart - drop);
+      } else {
+        // Buffer full with no progress: reset safely
+        this.chipLen = 0;
+        this.chipPos = 0;
+        this.sfdSearchStart = 0;
+        this.state = 'PREAMBLE';
+        this.preambleHits = 0;
+        this.lastBin = -1;
+      }
+    }
+    this.chipRe[this.chipLen] = re;
+    this.chipIm[this.chipLen] = im;
+    this.chipLen++;
+  }
+
   push(iqBytes) {
     const buf = iqBytes instanceof Int8Array ? iqBytes : new Int8Array(iqBytes.buffer, iqBytes.byteOffset, iqBytes.byteLength);
     let powerSum = 0;
     const pairs = buf.length >> 1;
     this.updateSpectrum(buf, pairs);
     for (let i = 0; i < pairs; i++) {
-      const iVal = buf[i * 2] / 128;
-      const qVal = buf[i * 2 + 1] / 128;
+      const rawI = buf[i * 2] / 128;
+      const rawQ = buf[i * 2 + 1] / 128;
+      this.dcRe += (rawI - this.dcRe) * 0.002;
+      this.dcIm += (rawQ - this.dcIm) * 0.002;
+      const iVal = rawI - this.dcRe;
+      const qVal = rawQ - this.dcIm;
       powerSum += iVal * iVal + qVal * qVal;
 
+      this.accRe += iVal;
+      this.accIm += qVal;
+      this.accCount++;
       this.phaseAcc += this.step;
       if (this.phaseAcc >= 1) {
         this.phaseAcc -= 1;
-        this.symRe[this.symFill] = iVal;
-        this.symIm[this.symFill] = qVal;
-        this.symFill++;
-        if (this.symFill === this.n) {
-          this.symFill = 0;
-          this.processSymbol();
-        }
+        this.pushChip(this.accRe / this.accCount, this.accIm / this.accCount);
+        this.accRe = 0;
+        this.accIm = 0;
+        this.accCount = 0;
       }
     }
+    this.processChips();
     if (pairs > 0) {
       const rms = Math.sqrt(powerSum / pairs);
       this.metrics.power = +(20 * Math.log10(Math.max(rms, 1e-5))).toFixed(1);
     }
   }
 
-  peakBin(useUpChirp = false) {
+  peakBinAt(start, useUpChirp = false, fracCfo = 0) {
     const chirp = useUpChirp ? this.upChirp : this.downChirp;
+    const cfoStep = fracCfo ? (-2 * Math.PI * fracCfo) / this.n : 0;
     for (let k = 0; k < this.n; k++) {
-      const sr = this.symRe[k];
-      const si = this.symIm[k];
+      let sr = this.chipRe[start + k];
+      let si = this.chipIm[start + k];
+      if (cfoStep) {
+        const ang = cfoStep * k;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const nr = sr * ca - si * sa;
+        si = sr * sa + si * ca;
+        sr = nr;
+      }
       const cr = chirp.re[k];
       const ci = chirp.im[k];
       this.fftRe[k] = sr * cr - si * ci;
@@ -405,84 +462,130 @@ export class LoraDemodulator {
       }
     }
     avgMag /= this.n;
-    return { bin: best, snr: bestMag / Math.max(avgMag, 1e-9) };
+    const magAt = idx => {
+      const i = (idx + this.n) & (this.n - 1);
+      return Math.sqrt(this.fftRe[i] * this.fftRe[i] + this.fftIm[i] * this.fftIm[i]);
+    };
+    const a0 = Math.sqrt(bestMag);
+    const aL = magAt(best - 1);
+    const aR = magAt(best + 1);
+    const frac = 0.5 * (aR - aL) / Math.max(1e-9, 2 * a0 - aL - aR);
+    return {
+      bin: best,
+      snr: bestMag / Math.max(avgMag, 1e-9),
+      mag: bestMag,
+      frac: Math.max(-0.5, Math.min(0.5, frac)),
+    };
   }
 
-  processSymbol() {
-    if (this.state === 'PREAMBLE') {
-      const { bin, snr } = this.peakBin(false);
-      if (snr > 4 && (this.lastBin < 0 || Math.abs(bin - this.lastBin) <= 1 || Math.abs(bin - this.lastBin) >= this.n - 1)) {
-        this.preambleHits++;
-        this.metrics.chirps++;
-        this.lastBin = bin;
-        return;
-      }
-      if (this.preambleHits >= 4) {
-        this.state = 'SFD';
-        this.sfdWait = 0;
-        const sfd = this.peakBin(true);
-        if (sfd.snr > 4) {
-          this.state = 'SFD_2';
-          return;
+  processChips() {
+    while (true) {
+      if (this.state === 'PREAMBLE') {
+        if (this.chipLen - this.chipPos < this.n) return;
+        const { bin, snr } = this.peakBinAt(this.chipPos, false);
+        const diff = this.lastBin < 0 ? 0 : Math.min(
+          Math.abs(bin - this.lastBin),
+          this.n - Math.abs(bin - this.lastBin)
+        );
+        if (snr > 4 && (this.lastBin < 0 || diff <= 1)) {
+          this.preambleHits++;
+          this.metrics.chirps++;
+          this.lastBin = bin;
+          this.chipPos += this.n;
+          continue;
         }
-        return;
+        if (this.preambleHits >= 4) {
+          this.state = 'SFD';
+          this.sfdSearchStart = Math.max(this.n, this.chipPos - this.n);
+          continue;
+        }
+        this.preambleHits = 0;
+        this.lastBin = -1;
+        this.chipPos += Math.max(1, this.n >> 1);
+        continue;
       }
-      this.preambleHits = 0;
-      this.lastBin = -1;
-      return;
-    }
 
-    if (this.state === 'SFD') {
-      const sfd = this.peakBin(true);
-      if (sfd.snr > 4) {
-        this.state = 'SFD_2';
-        return;
-      }
-      if (++this.sfdWait > 4) {
+      if (this.state === 'SFD') {
+        const searchEnd = this.sfdSearchStart + 4 * this.n;
+        if (this.chipLen < searchEnd + 2 * this.n) return;
+        const step = Math.max(1, this.n >> 3);
+        let bestT = -1;
+        let bestScore = -Infinity;
+        for (let t = this.sfdSearchStart; t <= searchEnd; t += step) {
+          const d0 = this.peakBinAt(t, true);
+          const d1 = this.peakBinAt(t + this.n, true);
+          if (d0.snr > 3.5 && d1.snr > 3.5) {
+            const dm = this.peakBinAt(t - this.n, true);
+            const score = d0.mag + d1.mag - dm.mag;
+            if (score > bestScore) {
+              bestScore = score;
+              bestT = t;
+            }
+          }
+        }
+        if (bestT >= 0) {
+          this.fracCfo = 0;
+          if (bestT >= 3 * this.n) {
+            const up = this.peakBinAt(bestT - 3 * this.n, false);
+            if (up.snr > 4) {
+              this.lastBin = up.bin;
+              this.fracCfo = up.frac;
+            }
+          }
+          this.chipPos = bestT + Math.round(2.25 * this.n);
+          this.state = 'PAYLOAD';
+          this.payloadBins.length = 0;
+          continue;
+        }
         this.state = 'PREAMBLE';
         this.preambleHits = 0;
         this.lastBin = -1;
+        this.chipPos = this.sfdSearchStart + this.n;
+        continue;
       }
-      return;
-    }
 
-    if (this.state === 'SFD_2') {
-      this.state = 'PAYLOAD';
-      this.payloadBins.length = 0;
-      return;
-    }
-
-    if (this.state === 'PAYLOAD') {
-      const { bin } = this.peakBin(false);
-      const norm = ((bin - this.lastBin) % this.n + this.n) % this.n;
-      this.payloadBins.push(norm);
-      if (this.payloadBins.length >= this.expectedSymbols) {
-        this.decodePayload();
-        this.state = 'PREAMBLE';
-        this.preambleHits = 0;
-        this.lastBin = -1;
+      if (this.state === 'PAYLOAD') {
+        if (this.chipLen - this.chipPos < this.n) return;
+        const { bin } = this.peakBinAt(this.chipPos, false, this.fracCfo);
+        const norm = ((bin - this.lastBin) % this.n + this.n) % this.n;
+        this.payloadBins.push(norm);
+        this.chipPos += this.n;
+        if (this.payloadBins.length === this.expectedSymbols && this.tryDecodeCr(this.cr)) {
+          this.metrics.packets++;
+          this.state = 'PREAMBLE';
+          this.preambleHits = 0;
+          this.lastBin = -1;
+          continue;
+        }
+        if (this.payloadBins.length >= this.maxSymbols) {
+          this.decodePayload();
+          this.state = 'PREAMBLE';
+          this.preambleHits = 0;
+          this.lastBin = -1;
+          continue;
+        }
       }
     }
   }
 
-  decodePayload() {
-    this.metrics.packets++;
-    const cwLen = this.cr + 4;
+  tryDecodeCr(cr) {
+    const cwLen = cr + 4;
+    const needed = this.blocks * cwLen;
+    if (this.payloadBins.length < needed) return false;
     const nibbles = [];
-    for (let b = 0; b + cwLen <= this.payloadBins.length; b += cwLen) {
+    for (let b = 0; b + cwLen <= needed; b += cwLen) {
       const codewords = new Uint8Array(this.sf);
       for (let i = 0; i < cwLen; i++) {
         const bin = this.payloadBins[b + i];
-        // Binary-to-Gray inverse: bin -> val
-        let val = bin;
-        for (let shift = 1; shift < this.sf; shift <<= 1) val ^= (val >> shift);
+        // Semtech SX127x RX Gray decode: binary-to-Gray
+        const val = bin ^ (bin >> 1);
         for (let j = 0; j < this.sf; j++) {
           const bit = (val >> ((j - i + this.sf) % this.sf)) & 1;
           codewords[j] |= bit << i;
         }
       }
       for (let j = 0; j < this.sf; j++) {
-        nibbles.push(hammingDecode(codewords[j], this.cr));
+        nibbles.push(hammingDecode(codewords[j], cr));
       }
     }
     const bytes = new Uint8Array(this.packetBytes);
@@ -494,6 +597,16 @@ export class LoraDemodulator {
     if (sync) {
       this.metrics.crcOk++;
       this.onPacket?.(sync, bytes);
+      return true;
+    }
+    return false;
+  }
+
+  decodePayload() {
+    this.metrics.packets++;
+    for (const cr of [1, 2, 3, 4]) {
+      if (cr === this.cr) continue;
+      if (this.tryDecodeCr(cr)) return;
     }
   }
 }
