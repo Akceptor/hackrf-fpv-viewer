@@ -32,7 +32,8 @@ const origin = `http://${host}:${port}`;
 const state = { phase: 'idle', scanBands: null, frequency: null, standard: '', sequence: 0, message: '', readings: {} };
 const controlState = {
   phase: 'idle', mode: null, rateKey: '2g4-150', domain: 'ISM2G4', channelIndex: 40,
-  frequencyMhz: 2440, power: -100, packets: 0, crcOk: 0, message: '', solver: null,
+  frequencyMhz: 2440, power: -100, packets: 0, crcOk: 0, chirps: 0, iqBytes: 0,
+  scanProgress: null, spectrum: null, message: '', solver: null,
 };
 const RF_MARGIN_DB = 6;
 const FIELD_LOCK_TIMEOUT_MS = 4000;
@@ -287,6 +288,7 @@ function receiveControl(settings) {
   Object.assign(controlState, {
     phase: 'starting', mode, rateKey, domain: rate.domain, channelIndex: chIdx,
     frequencyMhz: domainChannelMhz(rate.domain, chIdx), power: -100, packets: 0, crcOk: 0,
+    chirps: 0, iqBytes: 0, scanProgress: null, spectrum: null,
     message: '', solver: solver.summary(),
   });
   log.length = 0;
@@ -330,11 +332,15 @@ async function runControl(active, { mode, rate, domainKey, channelIndex, lna, vg
           uid2: demoUid[2], uid3: demoUid[3], uid4: demoUid[4], uid5: demoUid[5],
           fhssIndex: idx, nonce: (step * 3) & 0xFF, otaVersion: 4,
         });
-        demod.push(synthesizeLoraIQ(pkt, { sf: rate.sf, bw: rate.bw, cr: rate.cr }));
+        const iq = synthesizeLoraIQ(pkt, { sf: rate.sf, bw: rate.bw, cr: rate.cr });
+        demod.push(iq);
         demod.push(new Int8Array(1024));
         controlState.power = demod.metrics.power;
         controlState.packets = demod.metrics.packets;
         controlState.crcOk = demod.metrics.crcOk;
+        controlState.chirps = demod.metrics.chirps;
+        controlState.iqBytes += iq.length + 1024;
+        controlState.spectrum = demod.metrics.spectrum;
         controlState.solver = solver.summary();
         step++;
       }, 220);
@@ -354,6 +360,7 @@ async function runControl(active, { mode, rate, domainKey, channelIndex, lna, vg
     Object.assign(controlState, {
       phase: mode === 'scan' ? 'scanning' : 'receiving',
       channelIndex: ch, frequencyMhz: mhz,
+      scanProgress: mode === 'scan' ? { index: idx + 1, total: channels.length } : null,
     });
     const sampleRate = rate.sampleRate || ELRS_SAMPLE_RATE;
     const basebandHz = rate.basebandHz || 1_750_000;
@@ -397,6 +404,7 @@ async function runControl(active, { mode, rate, domainKey, channelIndex, lna, vg
         if (closing) return;
         lastData = Date.now();
         firstData ||= lastData;
+        controlState.iqBytes += bytes.length;
         demod.push(bytes);
       };
       if (pipe) {
@@ -423,6 +431,8 @@ async function runControl(active, { mode, rate, domainKey, channelIndex, lna, vg
         controlState.power = demod.metrics.power;
         controlState.packets = demod.metrics.packets;
         controlState.crcOk = demod.metrics.crcOk;
+        controlState.chirps = demod.metrics.chirps;
+        controlState.spectrum = demod.metrics.spectrum;
         if (now - (lastData || started) > 4000) {
           failure = 'No IQ arrived from the HackRF. Check the connection and close other SDR applications.';
           active.closeStream();

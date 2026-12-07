@@ -59,6 +59,8 @@
   .uid-box { padding: 14px 15px; display: grid; gap: 8px; }
   .uid-value { font: 600 22px/1.3 ui-monospace, monospace; color: #91daca; letter-spacing: .04em; }
   .uid-candidates { font: 13px/1.5 ui-monospace, monospace; color: #a7b7c2; }
+  .waterfall-wrap { background: #070a0c; border-top: 1px solid #2d3944; padding: 8px 15px 12px; display: grid; gap: 6px; }
+  #ctrlWaterfall { width: 100%; height: 110px; aspect-ratio: auto; image-rendering: pixelated; border: 1px solid #232d36; border-radius: 6px; background: #070a0c; }
   textarea { width: 100%; min-height: 120px; resize: vertical; color: #dae8ef; background: #070a0c;
              border: 1px solid #435260; border-radius: 7px; padding: 8px; }
   @media (max-width: 780px) {
@@ -121,9 +123,14 @@
     <section aria-label="ELRS UID recovery">
       <div class="heading"><h2>Binding UID Recovery</h2><span class="meta" id="ctrlMeta"></span></div>
       <div class="uid-box">
-        <div class="meta">Recovered UID[2..5] (normal link traffic):</div>
+        <div class="meta">Recovered UID (ELRS Web UI decimal · hex):</div>
         <div class="uid-value" id="ctrlUid">—</div>
+        <div class="uid-candidates" id="ctrlUidHex"></div>
         <div class="uid-candidates" id="ctrlCandidates">Start a scan, tune to a channel, or run Demo.</div>
+      </div>
+      <div class="waterfall-wrap">
+        <div class="meta" id="ctrlProgress">Idle</div>
+        <canvas id="ctrlWaterfall" width="384" height="110" aria-label="ELRS RF waterfall"></canvas>
       </div>
     </section>
     <form id="ctrlControls">
@@ -434,6 +441,41 @@
   get('ctrlStop').onclick = () => ctrlCommand('stop');
   get('ctrlDemo').onclick = () => ctrlCommand('demo');
 
+  const wfCanvas = get('ctrlWaterfall');
+  const wfCtx = wfCanvas.getContext('2d', { alpha: false });
+  const wfRow = wfCtx.createImageData(wfCanvas.width, 2);
+  let lastIqBytes = -1;
+
+  function drawWaterfall(spectrum) {
+    if (!Array.isArray(spectrum) || !spectrum.length) return;
+    wfCtx.drawImage(wfCanvas, 0, 2);
+    const bins = spectrum.length;
+    for (let x = 0; x < wfCanvas.width; x++) {
+      const db = spectrum[Math.floor((x * bins) / wfCanvas.width)];
+      const t = Math.max(0, Math.min(1, (db + 85) / 60));
+      let r = 7, g = 10, b = 12;
+      if (t < 0.5) {
+        const k = t * 2;
+        r = Math.round(7 + k * 25);
+        g = Math.round(10 + k * 120);
+        b = Math.round(12 + k * 140);
+      } else {
+        const k = (t - 0.5) * 2;
+        r = Math.round(32 + k * 223);
+        g = Math.round(130 + k * 90);
+        b = Math.round(152 - k * 90);
+      }
+      for (let y = 0; y < 2; y++) {
+        const p = (y * wfCanvas.width + x) * 4;
+        wfRow.data[p] = r;
+        wfRow.data[p + 1] = g;
+        wfRow.data[p + 2] = b;
+        wfRow.data[p + 3] = 255;
+      }
+    }
+    wfCtx.putImageData(wfRow, 0, 0);
+  }
+
   async function updateControl() {
     try {
       const st = await (await fetch('/control/status')).json();
@@ -465,17 +507,36 @@
         ? `${st.frequencyMhz} MHz (ch ${st.channelIndex}) · ${st.power} dBFS` : '';
       get('ctrlPktStats').textContent = `${st.crcOk} CRC OK / ${st.packets} pkts`;
 
+      const prog = [];
+      if (ctrlActive) {
+        prog.push(st.phase.toUpperCase());
+        if (st.scanProgress) prog.push(`hop ${st.scanProgress.index}/${st.scanProgress.total}`);
+        prog.push(`${(st.iqBytes / 1e6).toFixed(1)} MB IQ`);
+        prog.push(`${st.chirps} chirps`);
+        prog.push(`${st.crcOk}/${st.packets} sync`);
+      } else {
+        prog.push('Idle');
+      }
+      get('ctrlProgress').textContent = prog.join(' · ');
+      if (ctrlActive && st.spectrum && st.iqBytes !== lastIqBytes) {
+        lastIqBytes = st.iqBytes;
+        drawWaterfall(st.spectrum);
+      }
+
       const sol = st.solver;
       if (sol && sol.uid4 !== null) {
         const hex = n => n.toString(16).padStart(2, '0');
-        get('ctrlUid').textContent = sol.solvedUid
+        get('ctrlUid').textContent = sol.solvedUidDec
+          || (sol.candidatesDec?.length ? `?, ?, ${sol.candidatesDec[0]} (+${sol.candidatesDec.length - 1})`
+            : `?, ?, ?, ?, ${sol.uid4}, ${sol.uid5}`);
+        get('ctrlUidHex').textContent = 'Hex: ' + (sol.solvedUid
           || (sol.candidates.length ? `??:??:${sol.candidates[0]} (+${sol.candidates.length - 1})`
-            : `??:??:??:??:${hex(sol.uid4)}:${hex(sol.uid5)}`);
+            : `??:??:??:??:${hex(sol.uid4)}:${hex(sol.uid5)}`));
         get('ctrlCandidates').textContent = sol.solvedUid
           ? `Locked via ${sol.observations} hop observations (OTA v${sol.otaVersion})`
-          : sol.candidates.length
-            ? `Candidates (${sol.candidateCount}): ${sol.candidates.join(', ')}`
-            : `UID[4..5] = ${hex(sol.uid4)}:${hex(sol.uid5)} · Waiting for non-sync hop to solve UID[2..3]`;
+          : sol.candidatesDec?.length
+            ? `Candidates (${sol.candidateCount}): ${sol.candidatesDec.map(c => `[${c}]`).join(' · ')}`
+            : `UID[4..5] = ${sol.uid4}, ${sol.uid5} (${hex(sol.uid4)}:${hex(sol.uid5)}) · Waiting for non-sync hop to solve UID[2..3]`;
 
         const tbody = get('ctrlPackets');
         tbody.replaceChildren();
@@ -484,10 +545,11 @@
           row.insertCell().textContent = p.channelIndex ?? '—';
           row.insertCell().textContent = p.fhssIndex;
           row.insertCell().textContent = p.nonce;
-          row.insertCell().textContent = `${hex(p.uid4)}:${hex(p.uid5)}`;
+          row.insertCell().textContent = `${p.uid4},${p.uid5} (${hex(p.uid4)}:${hex(p.uid5)})`;
         }
       } else {
         get('ctrlUid').textContent = '—';
+        get('ctrlUidHex').textContent = '';
         get('ctrlCandidates').textContent = ctrlActive
           ? 'Listening for ELRS sync packets…'
           : 'Start a scan, tune to a channel, or run Demo.';

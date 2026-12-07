@@ -331,13 +331,34 @@ export class LoraDemodulator {
     const nibbles = packetBytes * 2;
     const blocks = Math.ceil(nibbles / sf);
     this.expectedSymbols = blocks * (cr + 4);
-    this.metrics = { power: -100, packets: 0, crcOk: 0 };
+    this.specRe = new Float32Array(64);
+    this.specIm = new Float32Array(64);
+    this.spectrum = new Array(64).fill(-90);
+    this.metrics = { power: -100, packets: 0, crcOk: 0, chirps: 0, spectrum: this.spectrum };
+  }
+
+  updateSpectrum(buf, pairs) {
+    if (pairs < 64) return;
+    for (let k = 0; k < 64; k++) {
+      // Hann window across 64 IQ samples for a clean 2 MHz waterfall slice
+      const w = 0.5 * (1 - Math.cos((2 * Math.PI * k) / 63));
+      this.specRe[k] = (buf[k * 2] / 128) * w;
+      this.specIm[k] = (buf[k * 2 + 1] / 128) * w;
+    }
+    fft(this.specRe, this.specIm, false);
+    for (let k = 0; k < 64; k++) {
+      const shifted = (k + 32) & 63; // fftshift so DC is centered
+      const mag = Math.sqrt(this.specRe[shifted] * this.specRe[shifted] + this.specIm[shifted] * this.specIm[shifted]) / 32;
+      const db = Math.max(-95, Math.min(0, 20 * Math.log10(Math.max(mag, 1e-5))));
+      this.spectrum[k] = +(this.spectrum[k] * 0.4 + db * 0.6).toFixed(1);
+    }
   }
 
   push(iqBytes) {
     const buf = iqBytes instanceof Int8Array ? iqBytes : new Int8Array(iqBytes.buffer, iqBytes.byteOffset, iqBytes.byteLength);
     let powerSum = 0;
     const pairs = buf.length >> 1;
+    this.updateSpectrum(buf, pairs);
     for (let i = 0; i < pairs; i++) {
       const iVal = buf[i * 2] / 128;
       const qVal = buf[i * 2 + 1] / 128;
@@ -392,6 +413,7 @@ export class LoraDemodulator {
       const { bin, snr } = this.peakBin(false);
       if (snr > 4 && (this.lastBin < 0 || Math.abs(bin - this.lastBin) <= 1 || Math.abs(bin - this.lastBin) >= this.n - 1)) {
         this.preambleHits++;
+        this.metrics.chirps++;
         this.lastBin = bin;
         return;
       }
@@ -548,7 +570,8 @@ export class ElrsUidSolver {
   }
 
   summary() {
-    const fmt = arr => arr.map(b => b.toString(16).padStart(2, '0')).join(':');
+    const fmtHex = arr => arr.map(b => b.toString(16).padStart(2, '0')).join(':');
+    const fmtDec = arr => arr.join(', ');
     return {
       domain: this.domainKey,
       uid4: this.uid4,
@@ -556,8 +579,10 @@ export class ElrsUidSolver {
       otaVersion: this.otaVersion,
       observations: this.observations.length,
       candidateCount: this.candidates.length,
-      candidates: this.candidates.slice(0, 8).map(fmt),
-      solvedUid: this.solvedUid ? `??:??:${fmt(this.solvedUid)}` : null,
+      candidates: this.candidates.slice(0, 8).map(fmtHex),
+      candidatesDec: this.candidates.slice(0, 8).map(fmtDec),
+      solvedUid: this.solvedUid ? `??:??:${fmtHex(this.solvedUid)}` : null,
+      solvedUidDec: this.solvedUid ? `?, ?, ${fmtDec(this.solvedUid)}` : null,
       syncPackets: this.syncPackets,
     };
   }
