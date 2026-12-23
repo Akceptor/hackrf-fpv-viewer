@@ -46,3 +46,46 @@ The viewer supports analog video only. Preview is grayscale and omits audio and 
 ## Debug a channel
 
 Use **Tune** on the transmitter's frequency and let it run for several seconds. Open **Receiver diagnostics** and click **Copy log**. The log shows tuning and stream startup, measured IQ throughput, signal level, horizontal sync run length, vertical pulse candidates, spacing between candidate fields, usable lines, and decoded fields for both signal polarities. Compare candidate spacing to 20 ms for PAL or about 16.68 ms for NTSC. The viewer keeps the latest 200 entries in memory and clears them when you start a new session.
+
+## ELRS control link
+
+The **Control (ELRS)** tab and `tools/elrs-replay.mjs` listen for ExpressLRS LoRa sync packets and show part of the transmitter's binding UID. Both only receive. The decoder is tested against synthetic frames, including reference frames from the independent gr-lora_sdr implementation. It has not been verified against ELRS radio hardware.
+
+### Rates
+
+| Band | Rates | LoRa settings | Result |
+|---|---|---|---|
+| EU868, FCC915, AU915 | 250 Hz (LR1121 only), 200 Hz (also D50), 100 Hz, 50 Hz, 25 Hz | BW 500 kHz, SF5 to SF9 | UID[4] and UID[5] |
+| 2.4 GHz | 500, 250, 150, 50 Hz | BW 812.5 kHz, long interleaver | Frame detection and UID[5] parity only |
+
+The full-resolution (8+ channel) modes, K1000, FLRC and FSK modes are not decoded.
+
+### What can be known
+
+- A sync packet carries `UID[4]` and `UID[5]`. `UID[0..1]` are never on the air, and `UID[2..3]` are not in sync packets. The viewer shows them as `?`.
+- With ModelMatch on, the packet carries a modified `UID[5]`. The true value and the model id are recovered from the CRC.
+- A value is marked unconfirmed until two packets agree.
+- On 2.4 GHz the long-interleaver bit mapping is undocumented, so payloads are not decoded. The transmitter inverts IQ there when `UID[5]` is odd, so detected frames reveal that one bit.
+
+### Sync channel
+
+Sync packets are sent only on the domain's sync channel (FCC915 channel 20 at 915.5 MHz, EU868 channel 6 at 866.425 MHz, AU915 channel 10 at 921.5 MHz, 2.4 GHz channel 40 at 2440.4 MHz), about once every 5 seconds on a connected link. Allow at least a minute. **Auto-detect rate** stays on that channel and tries every rate of the selected band at once. Keep the receiver a few metres from the transmitter and reduce gain if it overloads.
+
+### Capture and replay
+
+To capture on one computer and decode on another, print the receive command for the band (or for one rate with `--rate fcc915-100`):
+
+```
+node tools/elrs-replay.mjs --domain FCC915 --show-capture-command
+```
+
+Run the printed `hackrf_transfer -r ...` command on the computer with the HackRF, copy `elrs.cs8` over (240 MB per minute below 1 GHz, 390 MB at 2.4 GHz), then:
+
+```
+node tools/elrs-replay.mjs elrs.cs8 --domain FCC915 --dump symbols.jsonl
+```
+
+`--dump` writes one line per detected frame with rate, sample offset, IQ polarity, frequency offset and raw payload symbol bins, which also works for the undecoded 2.4 GHz rates.
+
+Run the tests with `node --test elrs.test.mjs`.
+

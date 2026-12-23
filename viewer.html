@@ -123,10 +123,10 @@
     <section aria-label="ELRS UID recovery">
       <div class="heading"><h2>Binding UID Recovery</h2><span class="meta" id="ctrlMeta"></span></div>
       <div class="uid-box">
-        <div class="meta">Recovered UID (ELRS Web UI decimal · hex):</div>
+        <div class="meta">Binding UID (ELRS Web UI decimal · hex); only UID[4] and UID[5] are on the air in sync packets:</div>
         <div class="uid-value" id="ctrlUid">—</div>
         <div class="uid-candidates" id="ctrlUidHex"></div>
-        <div class="uid-candidates" id="ctrlCandidates">Start a scan, tune to a channel, or run Demo.</div>
+        <div class="uid-candidates" id="ctrlCandidates">Auto-detect the rate, tune to a channel, or run Demo.</div>
       </div>
       <div class="waterfall-wrap">
         <div class="meta" id="ctrlProgress">Idle</div>
@@ -140,18 +140,19 @@
       <label>LNA gain (dB)<input id="ctrlLna" type="number" value="16" min="0" max="40" step="8" required></label>
       <label>VGA gain (dB)<input id="ctrlVga" type="number" value="24" min="0" max="62" step="2" required></label>
       <span class="meta" id="ctrlBwInfo" style="width:100%;"></span>
-      <button id="ctrlScan" class="primary" type="button">Scan hops</button>
+      <button id="ctrlAuto" class="primary" type="button">Auto-detect rate</button>
       <button id="ctrlTune" type="submit">Tune</button>
       <button id="ctrlStop" type="button" disabled>Stop</button>
       <button id="ctrlDemo" type="button">Demo</button>
     </form>
+    <p id="ctrlWarning" role="status" style="color:#ffd18b;margin-top:10px;"></p>
     <p id="ctrlMessage" role="alert" style="color:#ffb79c;margin-top:10px;"></p>
   </div>
   <section aria-label="ELRS sync packets">
     <div class="heading"><h2>Sync packets</h2><span class="meta" id="ctrlPktStats">0 CRC OK</span></div>
     <div class="channels">
       <table>
-        <thead><tr><th>Ch</th><th>FHSS</th><th>Nonce</th><th>UID4:5</th></tr></thead>
+        <thead><tr><th>FHSS</th><th>Nonce</th><th>UID4:5</th></tr></thead>
         <tbody id="ctrlPackets"></tbody>
       </table>
     </div>
@@ -388,7 +389,7 @@
   get('tabControl').onclick = () => selectTab('control');
 
   function setCtrlControls() {
-    for (const id of ['ctrlScan', 'ctrlTune', 'ctrlDemo', 'ctrlRate', 'ctrlChannel', 'ctrlLna', 'ctrlVga']) {
+    for (const id of ['ctrlAuto', 'ctrlTune', 'ctrlDemo', 'ctrlRate', 'ctrlChannel', 'ctrlLna', 'ctrlVga']) {
       get(id).disabled = ctrlBusy || ctrlActive;
     }
     for (const btn of get('ctrlTemplates').querySelectorAll('button')) btn.disabled = ctrlBusy || ctrlActive;
@@ -437,7 +438,7 @@
   }
 
   get('ctrlControls').onsubmit = event => { event.preventDefault(); ctrlCommand('tune'); };
-  get('ctrlScan').onclick = () => ctrlCommand('scan');
+  get('ctrlAuto').onclick = () => ctrlCommand('auto');
   get('ctrlStop').onclick = () => ctrlCommand('stop');
   get('ctrlDemo').onclick = () => ctrlCommand('demo');
 
@@ -506,14 +507,17 @@
       get('ctrlMeta').textContent = st.frequencyMhz
         ? `${st.frequencyMhz} MHz (ch ${st.channelIndex}) · ${st.power} dBFS` : '';
       get('ctrlPktStats').textContent = `${st.crcOk} CRC OK / ${st.packets} pkts`;
+      get('ctrlWarning').textContent = st.warning || '';
 
+      const detected = ctrlRates?.[st.detectedRate]?.label;
       const prog = [];
       if (ctrlActive) {
         prog.push(st.phase.toUpperCase());
-        if (st.scanProgress) prog.push(`hop ${st.scanProgress.index}/${st.scanProgress.total}`);
+        prog.push(detected ? `decoding ${detected}` : st.mode === 'auto' ? 'trying every rate' : 'no frames yet');
         prog.push(`${(st.iqBytes / 1e6).toFixed(1)} MB IQ`);
-        prog.push(`${st.chirps} chirps`);
+        prog.push(`${st.frames} frames`);
         prog.push(`${st.crcOk}/${st.packets} sync`);
+        if (st.syncMismatch) prog.push(`${st.syncMismatch} preambles without ELRS sync word`);
       } else {
         prog.push('Idle');
       }
@@ -524,36 +528,34 @@
       }
 
       const sol = st.solver;
-      if (sol && sol.uid4 !== null) {
-        const hex = n => n.toString(16).padStart(2, '0');
-        get('ctrlUid').textContent = sol.solvedUidDec
-          || (sol.candidatesDec?.length ? `?, ?, ${sol.candidatesDec[0]} (+${sol.candidatesDec.length - 1})`
-            : `?, ?, ?, ?, ${sol.uid4}, ${sol.uid5}`);
-        get('ctrlUidHex').textContent = 'Hex: ' + (sol.solvedUid
-          || (sol.candidates.length ? `??:??:${sol.candidates[0]} (+${sol.candidates.length - 1})`
-            : `??:??:??:??:${hex(sol.uid4)}:${hex(sol.uid5)}`));
-        get('ctrlCandidates').textContent = sol.solvedUid
-          ? `Locked via ${sol.observations} hop observations (OTA v${sol.otaVersion})`
-          : sol.candidatesDec?.length
-            ? `Candidates (${sol.candidateCount}): ${sol.candidatesDec.map(c => `[${c}]`).join(' · ')}`
-            : `UID[4..5] = ${sol.uid4}, ${sol.uid5} (${hex(sol.uid4)}:${hex(sol.uid5)}) · Waiting for non-sync hop to solve UID[2..3]`;
-
-        const tbody = get('ctrlPackets');
-        tbody.replaceChildren();
-        for (const p of sol.syncPackets) {
-          const row = tbody.insertRow();
-          row.insertCell().textContent = p.channelIndex ?? '—';
-          row.insertCell().textContent = p.fhssIndex;
-          row.insertCell().textContent = p.nonce;
-          row.insertCell().textContent = `${p.uid4},${p.uid5} (${hex(p.uid4)}:${hex(p.uid5)})`;
-        }
+      const hex = n => n.toString(16).padStart(2, '0');
+      get('ctrlUid').textContent = sol?.uidDec ?? '—';
+      get('ctrlUidHex').textContent = sol?.uidHex ? `Hex: ${sol.uidHex}` : '';
+      let notes;
+      if (sol?.uidDec) {
+        notes = [
+          sol.confirmed ? `${sol.count} agreeing packets` : '1 packet, unconfirmed',
+          `OTA v${sol.otaVersion}`,
+          `${sol.inverted ? 'inverted' : 'normal'} IQ`,
+          ...(sol.modelId === null ? [] : [`ModelMatch on, model id ${sol.modelId}`]),
+        ];
+      } else if (sol?.liFrames) {
+        notes = ['2.4 GHz frames detected; payload decoding not supported (long interleaver undocumented)',
+          `${sol.liFrames} frames`,
+          ...(sol.uid5Parity ? [`UID[5] is ${sol.uid5Parity}`] : [])];
       } else {
-        get('ctrlUid').textContent = '—';
-        get('ctrlUidHex').textContent = '';
-        get('ctrlCandidates').textContent = ctrlActive
-          ? 'Listening for ELRS sync packets…'
-          : 'Start a scan, tune to a channel, or run Demo.';
-        get('ctrlPackets').replaceChildren();
+        notes = [ctrlActive ? 'Listening for ELRS sync packets (about one every 5 s on a connected link)…'
+          : 'Auto-detect the rate, tune to a channel, or run Demo.'];
+      }
+      get('ctrlCandidates').textContent = notes.join(' · ');
+
+      const tbody = get('ctrlPackets');
+      tbody.replaceChildren();
+      for (const p of sol?.syncPackets ?? []) {
+        const row = tbody.insertRow();
+        row.insertCell().textContent = p.fhssIndex;
+        row.insertCell().textContent = p.nonce;
+        row.insertCell().textContent = `${p.uid4},${p.uid5} (${hex(p.uid4)}:${hex(p.uid5)})`;
       }
     } catch {
       // Ignore transient poll errors

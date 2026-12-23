@@ -1,0 +1,2 @@
+.worktrees/
+!fixtures/*.cs8.gz

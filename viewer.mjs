@@ -10,8 +10,8 @@ import { join } from 'node:path';
 import { Decoder, MIN_SYNC_LINES, SAMPLE_RATE } from './decoder.mjs';
 import { makeDemoField } from './demo.mjs';
 import {
-  ELRS_DOMAINS, ELRS_RATES, ELRS_SAMPLE_RATE, ELRS_TEMPLATES, ElrsUidSolver, LoraDemodulator,
-  buildSyncPacketBytes, domainChannelMhz, fhssBuildSequence, synthesizeLoraIQ,
+  ELRS_DOMAINS, ELRS_RATES, ELRS_TEMPLATES, ElrsUidSolver, LoraDemodulator,
+  buildSyncPacketBytes, domainChannelMhz, liSymbolCount, synthesizeLoraIQ,
 } from './elrs.mjs';
 
 const bands = {
@@ -32,8 +32,8 @@ const origin = `http://${host}:${port}`;
 const state = { phase: 'idle', scanBands: null, frequency: null, standard: '', sequence: 0, message: '', readings: {} };
 const controlState = {
   phase: 'idle', mode: null, rateKey: '2g4-150', domain: 'ISM2G4', channelIndex: 40,
-  frequencyMhz: 2440, power: -100, packets: 0, crcOk: 0, chirps: 0, iqBytes: 0,
-  scanProgress: null, spectrum: null, message: '', solver: null,
+  frequencyMhz: 2440.4, power: -100, packets: 0, crcOk: 0, frames: 0, syncMismatch: 0, chirps: 0, iqBytes: 0,
+  detectedRate: null, spectrum: null, message: '', warning: '', solver: null,
 };
 const RF_MARGIN_DB = 6;
 const FIELD_LOCK_TIMEOUT_MS = 4000;
@@ -276,8 +276,9 @@ function receiveControl(settings) {
   const rate = ELRS_RATES[rateKey];
   if (!rate) throw new Error('Select a valid ELRS rate.');
   const domain = ELRS_DOMAINS[rate.domain];
-  const chIdx = Number.isInteger(channelIndex) ? channelIndex : domain.syncIndex;
-  if (!['tune', 'scan', 'demo'].includes(mode) || chIdx < 0 || chIdx >= domain.channels
+  // Auto-detect and Demo always sit on the sync channel.
+  const chIdx = mode === 'tune' && Number.isInteger(channelIndex) ? channelIndex : domain.syncIndex;
+  if (!['tune', 'auto', 'demo'].includes(mode) || chIdx < 0 || chIdx >= domain.channels
       || !Number.isInteger(lna) || lna < 0 || lna > 40 || lna % 8
       || !Number.isInteger(vga) || vga < 0 || vga > 62 || vga % 2) {
     throw new Error('Enter a valid channel index and gain steps.');
@@ -287,61 +288,95 @@ function receiveControl(settings) {
   const solver = new ElrsUidSolver(rate.domain);
   Object.assign(controlState, {
     phase: 'starting', mode, rateKey, domain: rate.domain, channelIndex: chIdx,
-    frequencyMhz: domainChannelMhz(rate.domain, chIdx), power: -100, packets: 0, crcOk: 0,
-    chirps: 0, iqBytes: 0, scanProgress: null, spectrum: null,
-    message: '', solver: solver.summary(),
+    frequencyMhz: domainChannelMhz(rate.domain, chIdx), power: -100, packets: 0, crcOk: 0, frames: 0,
+    syncMismatch: 0, chirps: 0, iqBytes: 0, detectedRate: null, spectrum: null, message: '',
+    warning: chIdx === domain.syncIndex ? '' : `Sync packets only occur on channel ${domain.syncIndex}.`,
+    solver: solver.summary(),
   });
   log.length = 0;
   record('Control session started', { mode, rateKey, domain: rate.domain, channelIndex: chIdx, lna, vga });
-  runControl(active, { mode, rate, domainKey: rate.domain, channelIndex: chIdx, lna, vga, solver }).catch(error => {
+  runControl(active, { mode, rateKey, channelIndex: chIdx, lna, vga, solver }).catch(error => {
     if (!active.stopped) {
       record('Control receiver error', { message: error.message });
       Object.assign(controlState, { phase: 'error', message: error.message });
     }
   }).finally(() => {
     session = null;
-    if (active.stopped) Object.assign(controlState, { phase: 'idle', mode: null, message: '' });
+    if (active.stopped) Object.assign(controlState, { phase: 'idle', mode: null, message: '', warning: '' });
   });
 }
 
-async function runControl(active, { mode, rate, domainKey, channelIndex, lna, vga, solver }) {
-  const domain = ELRS_DOMAINS[domainKey];
-  if (mode === 'demo') {
-    const demoUid = [0x00, 0x00, 0x2B, 0xCD, 0x56, 0x78];
-    const seed = ((demoUid[2] << 24) | (demoUid[3] << 16) | (demoUid[4] << 8) | (demoUid[5] ^ 4)) >>> 0;
-    const seq = fhssBuildSequence(seed, domain.channels, domain.syncIndex);
-    const demod = new LoraDemodulator({
-      bw: rate.bw, sf: rate.sf, cr: rate.cr,
-      onPacket: sync => {
-        const ch = seq[sync.fhssIndex];
-        controlState.channelIndex = ch;
-        controlState.frequencyMhz = domainChannelMhz(domainKey, ch);
-        solver.addSyncPacket(sync, ch);
+function createReceivers(rateKeys, solver, phase) {
+  let lastRejected = 0;
+  const demods = rateKeys.map(key => {
+    const rate = ELRS_RATES[key];
+    return new LoraDemodulator({
+      ...rate,
+      ctx: { domain: rate.domain, rfRateEnum: rate.rfRateEnum },
+      onFrame: info => {
+        controlState.detectedRate = key;
+        if (rate.li) {
+          solver.addLiFrame(info);
+          controlState.solver = solver.summary();
+        }
+        // Without a known UID a rejected frame may be RC data or a bad decode.
+        if (!info.sync && Date.now() - lastRejected >= 1000) {
+          lastRejected = Date.now();
+          record(rate.li ? 'Undecoded frame' : 'Frame rejected', {
+            rate: key, inverted: info.inverted, cfoHz: info.cfoHz,
+            ...(info.bytes ? { hex: Buffer.from(info.bytes).toString('hex') } : { bins: info.bins }),
+          });
+        }
+      },
+      onPacket: (sync, bytes, info) => {
+        solver.addSyncPacket(sync, info);
         controlState.solver = solver.summary();
+        controlState.phase = phase;
+        record('ELRS sync decoded', {
+          rate: key, hex: Buffer.from(bytes).toString('hex'), inverted: info.inverted, cfoHz: info.cfoHz,
+          fhssIndex: sync.fhssIndex, uid4: sync.uid4, uid5: sync.uid5, modelId: sync.modelId,
+        });
       },
     });
+  });
+  const update = () => {
+    const total = name => demods.reduce((sum, d) => sum + d.metrics[name], 0);
+    for (const name of ['packets', 'crcOk', 'frames', 'syncMismatch', 'chirps']) controlState[name] = total(name);
+    controlState.power = demods[0].metrics.power;
+    controlState.spectrum = demods[0].metrics.spectrum;
+  };
+  const push = bytes => {
+    controlState.iqBytes += bytes.length;
+    for (const demod of demods) demod.push(bytes);
+    update();
+  };
+  return { push };
+}
+
+async function runControl(active, { mode, rateKey, channelIndex, lna, vga, solver }) {
+  const rate = ELRS_RATES[rateKey];
+  const domain = ELRS_DOMAINS[rate.domain];
+  const rateKeys = mode === 'auto'
+    ? Object.keys(ELRS_RATES).filter(key => ELRS_RATES[key].domain === rate.domain) : [rateKey];
+  const receivers = createReceivers(rateKeys, solver, mode === 'demo' ? 'demo' : 'locked');
+
+  if (mode === 'demo') {
     controlState.phase = 'demo';
+    const syncStep = domain.channels;
+    const syncCount = Math.floor(256 / domain.channels);
     let step = 0;
     await new Promise(resolve => {
       const timer = setInterval(() => {
-        const idx = step % 16;
-        const ch = seq[idx];
-        controlState.channelIndex = ch;
-        controlState.frequencyMhz = domainChannelMhz(domainKey, ch);
-        const pkt = buildSyncPacketBytes({
-          uid2: demoUid[2], uid3: demoUid[3], uid4: demoUid[4], uid5: demoUid[5],
-          fhssIndex: idx, nonce: (step * 3) & 0xFF, otaVersion: 4,
+        const payload = rate.li ? null : buildSyncPacketBytes({
+          uid4: 0x56, uid5: 0x78, fhssIndex: (step % syncCount) * syncStep,
+          nonce: (step * 3) & 0xFF, rfRateEnum: rate.rfRateEnum[0],
         });
-        const iq = synthesizeLoraIQ(pkt, { sf: rate.sf, bw: rate.bw, cr: rate.cr });
-        demod.push(iq);
-        demod.push(new Int8Array(1024));
-        controlState.power = demod.metrics.power;
-        controlState.packets = demod.metrics.packets;
-        controlState.crcOk = demod.metrics.crcOk;
-        controlState.chirps = demod.metrics.chirps;
-        controlState.iqBytes += iq.length + 1024;
-        controlState.spectrum = demod.metrics.spectrum;
-        controlState.solver = solver.summary();
+        const symbols = rate.li
+          ? Array.from({ length: liSymbolCount(rate.sf, rate.cr) }, () => Math.floor(Math.random() * (1 << rate.sf)))
+          : null;
+        receivers.push(synthesizeLoraIQ(payload, {
+          ...rate, symbols, extras: rate.li && rate.sf <= 6, snrDb: 15, cfoHz: 8000,
+        }));
         step++;
       }, 220);
       active.closeStream = () => { clearInterval(timer); resolve(); };
@@ -349,113 +384,81 @@ async function runControl(active, { mode, rate, domainKey, channelIndex, lna, vg
     return;
   }
 
-  const channels = mode === 'scan'
-    ? [domain.syncIndex, ...Array.from({ length: domain.channels }, (_, i) => i).filter(i => i !== domain.syncIndex)]
-    : [channelIndex];
-
-  for (let idx = 0; !active.stopped; idx = (idx + 1) % channels.length) {
-    const ch = channels[idx];
-    const mhz = domainChannelMhz(domainKey, ch);
-    const centerHz = Math.round(mhz * 1_000_000);
-    Object.assign(controlState, {
-      phase: mode === 'scan' ? 'scanning' : 'receiving',
-      channelIndex: ch, frequencyMhz: mhz,
-      scanProgress: mode === 'scan' ? { index: idx + 1, total: channels.length } : null,
-    });
-    const sampleRate = rate.sampleRate || ELRS_SAMPLE_RATE;
-    const basebandHz = rate.basebandHz || 1_750_000;
-    const demod = new LoraDemodulator({
-      sampleRate, bw: rate.bw, sf: rate.sf, cr: rate.cr,
-      onPacket: sync => {
-        solver.addSyncPacket(sync, ch);
-        controlState.solver = solver.summary();
-        controlState.phase = 'locked';
-        record('ELRS Sync decoded', { mhz, ch, fhssIndex: sync.fhssIndex, uid4: sync.uid4, uid5: sync.uid5 });
-      },
-    });
-    record('Control tuning', { mhz, ch, centerHz, loraBwHz: rate.bw, sampleRate, basebandHz });
-    const destination = process.platform === 'win32'
-      ? String.raw`\\.\pipe\fpv-elrs-${randomUUID()}` : '-';
-    const pipe = destination === '-' ? null : createPipe();
-    let iqSocket;
-    if (pipe) {
-      pipe.listen(destination);
-      await once(pipe, 'listening');
-      if (active.stopped) { pipe.close(); return; }
-    }
-
-    await new Promise((resolve, reject) => {
-      const child = spawn(tool, [
-        '-r', destination, '-f', String(centerHz), '-s', String(sampleRate),
-        '-b', String(basebandHz), '-l', String(lna), '-g', String(vga), '-a', '0', '-p', '0',
-      ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-      let diagnostics = '';
-      let closing = false;
-      let firstData = 0;
-      let lastData = 0;
-      let failure;
-      const started = Date.now();
-      active.closeStream = () => {
-        if (closing) return;
-        closing = true;
-        child.kill();
-      };
-      const onIQ = bytes => {
-        if (closing) return;
-        lastData = Date.now();
-        firstData ||= lastData;
-        controlState.iqBytes += bytes.length;
-        demod.push(bytes);
-      };
-      if (pipe) {
-        child.stdout.resume();
-        pipe.on('connection', socket => {
-          if (iqSocket || closing) { socket.destroy(); return; }
-          iqSocket = socket;
-          socket.on('data', onIQ);
-          socket.on('error', error => {
-            if (closing) return;
-            failure = error.message;
-            active.closeStream();
-          });
-        });
-      } else child.stdout.on('data', onIQ);
-      child.stderr.on('data', data => { diagnostics = (diagnostics + data).slice(-2000); });
-      child.on('error', error => {
-        failure = error.code === 'ENOENT'
-          ? 'hackrf_transfer was not found. Install HackRF Tools or set HACKRF_TRANSFER to its full path.'
-          : error.message;
-      });
-      const timer = setInterval(() => {
-        const now = Date.now();
-        controlState.power = demod.metrics.power;
-        controlState.packets = demod.metrics.packets;
-        controlState.crcOk = demod.metrics.crcOk;
-        controlState.chirps = demod.metrics.chirps;
-        controlState.spectrum = demod.metrics.spectrum;
-        if (now - (lastData || started) > 4000) {
-          failure = 'No IQ arrived from the HackRF. Check the connection and close other SDR applications.';
-          active.closeStream();
-          return;
-        }
-        if (mode === 'scan' && firstData && now - firstData > 1100) {
-          active.closeStream();
-        }
-      }, 100);
-      child.on('close', (code, signal) => {
-        clearInterval(timer);
-        iqSocket?.destroy();
-        pipe?.close();
-        active.closeStream = null;
-        if (active.stopped || (closing && !failure)) resolve();
-        else {
-          const reason = diagnostics.split(/\r?\n/).filter(line => /failed|error|invalid/i.test(line)).at(-1);
-          reject(new Error(failure || reason || diagnostics.trim().split(/\r?\n/).at(-1)
-            || `HackRF capture ended (${code ?? signal}).`));
-        }
-      });
-    });
+  controlState.phase = 'receiving';
+  const centerHz = Math.round(controlState.frequencyMhz * 1_000_000);
+  const { sampleRate, basebandHz } = rate;
+  record('Control tuning', { mhz: controlState.frequencyMhz, ch: channelIndex, centerHz, rates: rateKeys, sampleRate, basebandHz });
+  const destination = process.platform === 'win32'
+    ? String.raw`\\.\pipe\fpv-elrs-${randomUUID()}` : '-';
+  const pipe = destination === '-' ? null : createPipe();
+  let iqSocket;
+  if (pipe) {
+    pipe.listen(destination);
+    await once(pipe, 'listening');
+    if (active.stopped) { pipe.close(); return; }
   }
+
+  await new Promise((resolve, reject) => {
+    const child = spawn(tool, [
+      '-r', destination, '-f', String(centerHz), '-s', String(sampleRate),
+      '-b', String(basebandHz), '-l', String(lna), '-g', String(vga), '-a', '0', '-p', '0',
+    ], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let diagnostics = '';
+    let closing = false;
+    let firstData = 0;
+    let lastData = 0;
+    let failure;
+    const started = Date.now();
+    active.closeStream = () => {
+      if (closing) return;
+      closing = true;
+      child.kill();
+    };
+    const onIQ = bytes => {
+      if (closing) return;
+      lastData = Date.now();
+      firstData ||= lastData;
+      receivers.push(bytes);
+    };
+    if (pipe) {
+      child.stdout.resume();
+      pipe.on('connection', socket => {
+        if (iqSocket || closing) { socket.destroy(); return; }
+        iqSocket = socket;
+        socket.on('data', onIQ);
+        socket.on('error', error => {
+          if (closing) return;
+          failure = error.message;
+          active.closeStream();
+        });
+      });
+    } else child.stdout.on('data', onIQ);
+    child.stderr.on('data', data => { diagnostics = (diagnostics + data).slice(-2000); });
+    child.on('error', error => {
+      failure = error.code === 'ENOENT'
+        ? 'hackrf_transfer was not found. Install HackRF Tools or set HACKRF_TRANSFER to its full path.'
+        : error.message;
+    });
+    const timer = setInterval(() => {
+      const now = Date.now();
+      if (now - (lastData || started) > 4000) {
+        failure = 'No IQ arrived from the HackRF. Check the connection and close other SDR applications.';
+        active.closeStream();
+      }
+    }, 100);
+    child.on('close', (code, signal) => {
+      clearInterval(timer);
+      iqSocket?.destroy();
+      pipe?.close();
+      active.closeStream = null;
+      if (active.stopped || (closing && !failure)) resolve();
+      else {
+        const reason = diagnostics.split(/\r?\n/).filter(line => /failed|error|invalid/i.test(line)).at(-1);
+        reject(new Error(failure || reason || diagnostics.trim().split(/\r?\n/).at(-1)
+          || `HackRF capture ended (${code ?? signal}).`));
+      }
+    });
+  });
 }
 
 const htmlFile = new URL('./viewer.html', import.meta.url);
